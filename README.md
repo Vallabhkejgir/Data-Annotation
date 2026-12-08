@@ -14,7 +14,7 @@ Production-grade **5-Layer Multimodal Data-Labeling Agent System for Frontier Mo
 | **Layer 4 — Production & Ops** | Independent `asyncio.Semaphore` worker pools per modality, context-propagated `TraceSpan` waterfalls tagged with `item_id` and `guideline_version`, SQLite WAL persistence, FastAPI REST API, CLI, and 6-tab React Reviewer & Ops Console. | `app/storage/db.py`, `app/observability/tracer.py`, `app/api/routes.py`, `app/cli.py`, `frontend/` |
 | **Layer 5 — Optimization** | Deterministic prompt-prefix cache ordering (`[frozen contract + tool schemas + section chunks]` before `[exemplars + item working memory]`), SHA-256 prefix fingerprinting, ~90% cost / ~85% latency savings tracking, and section-grouped batch execution. | `app/llm/prefix_cache.py`, `app/agents/orchestrator.py` |
 
-See [`docs/architecture.md`](docs/architecture.md) for the complete layer-by-layer and follow-up walkthrough.
+See [`docs/architecture.md`](docs/architecture.md) for the complete layer-by-layer and follow-up mapping, and [`docs/workflow-walkthrough.md`](docs/workflow-walkthrough.md) for the step-by-step operational report tracing how items flow through the architecture diagram below.
 
 ---
 
