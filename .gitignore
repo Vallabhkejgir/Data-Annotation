@@ -28,4 +28,4 @@ frontend/.vite/
 frontend/coverage/
 node_modules/
 *.tsbuildinfo
-test/
+tests/
