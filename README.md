@@ -18,6 +18,114 @@ See [`docs/architecture.md`](docs/architecture.md) for the complete layer-by-lay
 
 ---
 
+## System Architecture Flowchart
+
+```mermaid
+flowchart TD
+    %% Styling
+    classDef input fill:#1e293b,stroke:#64748b,color:#f8fafc,stroke-width:1.5px
+    classDef knowledge fill:#0f3d3e,stroke:#14b8a6,color:#f0fdfa,stroke-width:1.5px
+    classDef agent fill:#1e1b4b,stroke:#818cf8,color:#eef2ff,stroke-width:1.5px
+    classDef router fill:#3b0764,stroke:#c084fc,color:#faf5ff,stroke-width:1.5px
+    classDef guard fill:#451a03,stroke:#f59e0b,color:#fffbeb,stroke-width:1.5px
+    classDef danger fill:#450a0a,stroke:#f87171,color:#fef2f2,stroke-width:1.5px
+    classDef success fill:#052e16,stroke:#4ade80,color:#f0fdf4,stroke-width:1.5px
+    classDef obs fill:#172554,stroke:#60a5fa,color:#eff6ff,stroke-width:1.5px
+
+    %% Cross-cutting Observability & Eval Gate
+    OBS["Layer 4 & 3 Cross-Cutting Spine<br/>Context-Propagated TraceSpan Waterfall (trace_id, item_id, guideline_version)<br/>+ 6-Component Eval & Rollout Gate (recall@k, citation acc, 0% DON'T ceiling, false-deflection, pass^k)"]:::obs
+
+    %% Knowledge Ingestion & Revision Subgraph
+    subgraph L2_INGEST["Layer 2A: Structure-Aware Guideline Ingestion & Revision Diffing"]
+        GDOC["Client Guideline Document<br/>(v1.0 / v2.0 Markdown)"]:::input
+        PARSER["Structure-Aware Parser<br/>(procedure_step, do, dont,<br/>ambiguity_rule, atomic worked_example tables)"]:::knowledge
+        INJ_SCAN["Ingestion Prompt-Injection Scanner<br/>Quarantines untrusted / unslotted text"]:::danger
+        VINDEX["Isolated Per-Program Versioned Index<br/>Namespace: (program_id, guideline_version)"]:::knowledge
+        REV_DIFF["Structural Revision Diff Engine<br/>Selectively re-queues ONLY items<br/>citing modified or removed sections"]:::knowledge
+
+        GDOC --> PARSER
+        PARSER -->|"Untrusted / injected lines"| INJ_SCAN
+        PARSER -->|"Validated structural chunks"| VINDEX
+        VINDEX -->|"On guideline bump (v1 -> v2)"| REV_DIFF
+    end
+
+    %% Orchestrator, A2A Sub-Agents & MCP Tools
+    subgraph L2_EXEC["Layer 2B & Layer 4: A2A Orchestrator, Modality Sub-Agents & MCP Tools"]
+        RAW["Raw Multimodal Items<br/>(Video, Audio, Image, Text)"]:::input
+        BATCH["Section-Grouped Batcher & Orchestrator<br/>Orders items by (modality, candidate_section)"]:::agent
+
+        subgraph POOLS["Independent Async Modality Worker Pools (Bounded ReAct Loops)"]
+            VID["VideoAgent<br/>MCP: parse_video + SQLite Cache"]:::agent
+            AUD["AudioAgent<br/>MCP: parse_audio + SQLite Cache"]:::agent
+            IMG["ImageAgent<br/>MCP: fetch_asset + Asset Scan"]:::agent
+            TXT["TextAgent<br/>MCP: fetch_asset + Asset Scan"]:::agent
+        end
+
+        RETRY{"Tool Call Succeeded?<br/>Bounded Retry w/ Backoff<br/>(MAX_TOOL_RETRIES = 3)"}:::guard
+        DLQ["Dead-Letter Queue (On-Call Ops)<br/>Isolated from Ambiguity Review Queue"]:::danger
+
+        RAW --> BATCH
+        REV_DIFF -.->|"Impacted items only"| BATCH
+        BATCH -->|"A2ATaskEnvelope"| VID & AUD & IMG & TXT
+        VID & AUD & IMG & TXT --> RETRY
+        RETRY -->|"Exhausted system / media error"| DLQ
+    end
+
+    %% Agentic Retrieval, Memory & Layer 1/5 Model Routing
+    subgraph L1_ROUTE["Layer 1, 2C & 5: Agentic 2-Pass Retrieval, Exemplar Memory & 3-Way Router"]
+        PASS1["Pass-1 Single-Shot Retrieval<br/>(procedure_step, do, dont, worked_example)"]:::knowledge
+        P1_CHECK{"Clearly Resolved<br/>on Pass 1?"}:::guard
+        PASS2["Pass-2 Agentic Follow-Up Query<br/>Targets chunk_type == ambiguity_rule"]:::knowledge
+        FLOOR{"Clears Relevance<br/>Floor?"}:::guard
+
+        MEM["3-Tier Memory Lookup<br/>Short-Term + Working Tool Outputs +<br/>Top 2-3 Confirmed Exemplars (same version)"]:::knowledge
+        CACHE["Stable SHA-256 Prompt-Prefix Cache<br/>(Frozen Contract + Tool Schemas + Section Chunks)<br/>before (Confirmed Exemplars + Item Working Memory)"]:::router
+
+        ROUTE_DEC{"3-Way Model Router"}:::router
+        FAST["Fast Tier (FAST_MODEL)<br/>gemini-flash-lite-latest"]:::router
+        FRONTIER["Frontier Tier (FRONTIER_MODEL)<br/>gemini-4-carbon"]:::router
+        ZERO_CALL["Direct Escalate (0 LLM Calls)<br/>Novel / uncovered edge case"]:::guard
+
+        RETRY -->|"Working memory extracted"| PASS1
+        VINDEX --> PASS1
+        PASS1 --> P1_CHECK
+        P1_CHECK -->|"High margin, no ambiguity"| MEM
+        P1_CHECK -->|"Low margin / ambiguous"| PASS2
+        PASS2 --> FLOOR
+        FLOOR -->|"No (uncovered)"| ZERO_CALL
+        FLOOR -->|"Yes (ambiguity chunk matched)"| MEM
+        MEM --> CACHE --> ROUTE_DEC
+        ROUTE_DEC -->|"Clear Pass-1 rule"| FAST
+        ROUTE_DEC -->|"Pass-2 ambiguity or<br/>Flywheel category override"| FRONTIER
+    end
+
+    %% Layer 3 Guardrails, Human Review & Disagreement Flywheel
+    subgraph L3_GUARD["Layer 3: Inline Guardrails, Human Sign-Off & Disagreement Flywheel"]
+        GUARD{"Inline Real-Time Guardrails<br/>1. Valid guideline_chunk_id citation?<br/>2. Violates explicit DON'T rule?<br/>3. Prompt injection detected?<br/>4. Confidence >= threshold?"}:::guard
+
+        APPLY["MCP: apply_label (Idempotent)<br/>Keyed on (item_id, guideline_version)<br/>Refuses execution without citation"]:::success
+        SAMPLE{"Clean-Path Standing<br/>Audit Sample (20%)"}:::guard
+        HUMAN["Human Reviewer Workbench<br/>MCP: flag_for_review<br/>Approve as-is OR Edit + Reasoning"]:::guard
+
+        CONFIRMED["Confirmed Label Store<br/>Promoted to Versioned Long-Term<br/>Exemplar Memory"]:::success
+        FLYWHEEL["Disagreement Flywheel Diagnostics<br/>- Section cluster -> Retrieval / clarity gap<br/>- Cross-section category cluster -> Auto-promote to gemini-4-carbon"]:::obs
+
+        FAST & FRONTIER --> GUARD
+        ZERO_CALL -->|"flag_for_review (uncovered)"| HUMAN
+        GUARD -->|"Blocked / Low Conf / Mandatory Cat"| HUMAN
+        GUARD -->|"Clears all gates"| APPLY
+        APPLY --> SAMPLE
+        SAMPLE -->|"Sampled for false-deflection audit"| HUMAN
+        SAMPLE -->|"Unsampled clean pass"| OBS
+        HUMAN -->|"Approved or Human-Corrected"| CONFIRMED
+        HUMAN -->|"When Edited (system != final)"| FLYWHEEL
+        CONFIRMED -.->|"Teaches future passes<br/>(strictly version-gated)"| MEM
+        FLYWHEEL -.->|"Category tier override"| ROUTE_DEC
+    end
+```
+
+---
+
 ## Quickstart
 
 ### 1. Backend & CLI (Python >= 3.11)
